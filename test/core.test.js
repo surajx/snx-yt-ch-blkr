@@ -120,6 +120,31 @@ test('a "load more" page that keeps nothing also loses its continuation', () => 
   core.pruneResponse(page, env());
   assert.deepEqual(page.onResponseReceivedEndpoints[0].appendContinuationItemsAction.continuationItems, []);
 
+  // Search layout: the videos sit in a section beside the continuation, with ad slots left behind.
+  const search = {
+    onResponseReceivedCommands: [
+      {
+        appendContinuationItemsAction: {
+          continuationItems: [
+            { itemSectionRenderer: { contents: [lockup('v1', OTHER), { adSlotRenderer: {} }, lockup('v2', OTHER)] } },
+            continuation(),
+          ],
+        },
+      },
+    ],
+  };
+  core.pruneResponse(search, env({ endpoint: 'search', pathname: '/results' }));
+  assert.deepEqual(search.onResponseReceivedCommands[0].appendContinuationItemsAction.continuationItems, [
+    { itemSectionRenderer: { contents: [{ adSlotRenderer: {} }] } },
+  ]);
+
+  // A reply with no videos at all (comments) keeps its continuation.
+  const comments = {
+    onResponseReceivedEndpoints: [{ appendContinuationItemsAction: { continuationItems: [{ commentThreadRenderer: {} }, continuation()] } }],
+  };
+  core.pruneResponse(comments, env());
+  assert.equal(comments.onResponseReceivedEndpoints[0].appendContinuationItemsAction.continuationItems.length, 2);
+
   const mixed = {
     onResponseReceivedEndpoints: [
       { appendContinuationItemsAction: { continuationItems: [lockup('v1', OTHER), lockup('v2', ALLOWED), continuation()] } },
@@ -219,4 +244,71 @@ test('subscription page parsing', () => {
   const data = sync.extractJsonAfter(html, 'var ytInitialData =');
   assert.deepEqual([...sync.collectChannels(data)], [[ALLOWED, { title: 'Alpha', handle: '@alpha' }]]);
   assert.equal(sync.findContinuationToken(data), 'T');
+});
+
+// How uBlock Origin and Brave Shields force `owner[root][leaf]` to undefined: an accessor on the
+// root that locks the leaf on whatever object gets assigned, chaining to any accessor already there.
+function adBlockerTrap(owner, root, leaf) {
+  const previous = Object.getOwnPropertyDescriptor(owner, root);
+  let prevGetter;
+  let prevSetter;
+  let stored;
+  if (previous) {
+    owner[root] = undefined;
+    prevGetter = previous.get;
+    prevSetter = previous.set;
+  }
+  Object.defineProperty(owner, root, {
+    configurable: true,
+    get() {
+      if (prevGetter) prevGetter();
+      return stored;
+    },
+    set(value) {
+      if (prevSetter) prevSetter(value);
+      stored = value;
+      if (value instanceof Object) Object.defineProperty(value, leaf, { configurable: false, get: () => undefined, set() {} });
+    },
+  });
+}
+
+for (const order of ['ad blocker first', 'extension first']) {
+  test(`page-data hook coexists with an ad blocker's hook (${order})`, () => {
+    const page = {};
+    const seen = [];
+    const install = () => core.hookProperty(page, 'ytInitialPlayerResponse', (value) => value && seen.push(value));
+    if (order === 'ad blocker first') {
+      adBlockerTrap(page, 'ytInitialPlayerResponse', 'adPlacements');
+      install();
+    } else {
+      install();
+      adBlockerTrap(page, 'ytInitialPlayerResponse', 'adPlacements');
+    }
+    const response = { adPlacements: [{ ad: 1 }], videoDetails: { channelId: OTHER } };
+    page.ytInitialPlayerResponse = response;
+    const read = page.ytInitialPlayerResponse;
+    assert.equal(read, response, 'the page still gets the object it assigned');
+    assert.equal(read.adPlacements, undefined, "the ad blocker's stripping still applies");
+    assert.equal(seen[0], response, 'the extension still sees the value');
+  });
+}
+
+test('page-data hook works alone and keeps a value that was already set', () => {
+  const page = { ytInitialData: { early: true } };
+  const seen = [];
+  core.hookProperty(page, 'ytInitialData', (value) => seen.push(value));
+  assert.deepEqual(page.ytInitialData, { early: true });
+  const next = { contents: {} };
+  page.ytInitialData = next;
+  assert.equal(page.ytInitialData, next);
+  assert.equal(seen.at(-1), next);
+});
+
+test('blocking a player response does not trip over properties an ad blocker locked', () => {
+  const page = {};
+  adBlockerTrap(page, 'pr', 'playerAds');
+  page.pr = { playabilityStatus: { status: 'OK' }, streamingData: { formats: [1] }, playerAds: [1], videoDetails: { channelId: OTHER } };
+  assert.doesNotThrow(() => core.blockPlayerResponse(page.pr, 'Blocked', 'Not subscribed'));
+  assert.equal(page.pr.playabilityStatus.status, 'UNPLAYABLE');
+  assert.equal(page.pr.streamingData, undefined);
 });

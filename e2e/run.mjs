@@ -220,6 +220,19 @@ try {
     record('search shows only allowed-channel videos, no Shorts shelves', ok, { kinds: r.kinds, domVideos: r.domVideos, domShorts: r.domShorts });
     await screenshot(page, 'shot-search.png');
 
+    // A search with no allowed results must not keep loading page after page in the background.
+    await navigate(page, 'https://www.youtube.com/results?search_query=car+insurance');
+    await sleep(12000);
+    const empty = JSON.parse(await evaluate(page, `JSON.stringify({
+      moreRequests: performance.getEntriesByType('resource').filter((e) => e.name.includes('/youtubei/v1/search')).length,
+      stillLoading: !!document.querySelector('ytd-search ytd-continuation-item-renderer'),
+      videos: document.querySelectorAll('ytd-search yt-lockup-view-model, ytd-search ytd-video-renderer').length,
+    })`));
+    record('search with no allowed results stops paging', empty.videos === 0 && empty.moreRequests <= 1 && !empty.stillLoading, empty);
+    await navigate(page, 'https://www.youtube.com/results?search_query=rick+astley');
+    await waitFor(page, `document.querySelectorAll('ytd-search yt-lockup-view-model, ytd-search ytd-video-renderer').length > 0`, 20000);
+    await sleep(1500);
+
     // In-page navigation to an allowed video.
     const clicked = await evaluate(page, `(() => { const a = document.querySelector('ytd-search yt-lockup-view-model a[href*="/watch?v="]'); if (!a) return null; a.click(); return a.getAttribute('href'); })()`);
     await waitFor(page, `location.pathname === '/watch'`, 15000);
@@ -325,6 +338,47 @@ try {
     const text = await evaluate(pop, `JSON.stringify({ summary: document.getElementById('summary').textContent, sync: document.getElementById('syncStatus').textContent, problem: document.getElementById('problem').textContent, on: document.getElementById('enabled').checked })`);
     await screenshot(pop, 'shot-popup.png');
     record('popup renders status', /Only 1 channel can play/.test(JSON.parse(text).summary), JSON.parse(text));
+  }
+
+  if (want('shields')) {
+    // Brave Shields strips ad data from the same page globals and API replies this extension reads.
+    // The two must coexist. (A failure here can also mean Shields has not loaded its lists yet.)
+    const isBrave = /brave/i.test(BIN);
+    if (!isBrave) {
+      console.log('SKIP  ad blocker coexistence (not running in Brave)');
+    } else {
+      const AD_PROBE = `(() => {
+        const has = (o) => !!o && ['adPlacements', 'playerAds', 'adSlots'].some((k) => o[k] !== undefined);
+        const p = document.querySelector('#movie_player');
+        let api = null; try { api = p.getPlayerResponse(); } catch (e) {}
+        return JSON.stringify({
+          video: api && api.videoDetails ? api.videoDetails.videoId : null,
+          status: api && api.playabilityStatus ? api.playabilityStatus.status : null,
+          adDataInPage: has(window.ytInitialPlayerResponse), adDataInPlayer: has(api),
+          adShowing: !!(p && p.classList.contains('ad-showing')),
+        });
+      })()`;
+      const clean = (s) => s.status === 'OK' && !s.adDataInPage && !s.adDataInPlayer && !s.adShowing;
+      let s = {};
+      // A fresh profile downloads Shields' filter lists in its first half minute; allow for that.
+      for (let i = 0; i < 8; i++) {
+        await navigate(page, `https://www.youtube.com/watch?v=${ALLOWED_VIDEO}`);
+        await sleep(7000);
+        s = JSON.parse(await evaluate(page, AD_PROBE));
+        if (clean(s)) break;
+        await sleep(5000);
+      }
+      record('Brave Shields still strips ad data (page load)', clean(s), s);
+
+      const first = s.video;
+      await waitFor(page, `document.querySelectorAll('#secondary yt-lockup-view-model a[href*="/watch?v="]').length > 0`, 15000);
+      await evaluate(page, `(() => { const cur = new URLSearchParams(location.search).get('v'); const a = [...document.querySelectorAll('#secondary yt-lockup-view-model a[href*="/watch?v="]')].find((x) => !x.href.includes(cur)); if (a) a.click(); return !!a; })()`);
+      await waitFor(page, `(() => { const p = document.querySelector('#movie_player'); try { const id = p.getPlayerResponse().videoDetails.videoId; return id && id !== ${JSON.stringify(first)}; } catch (e) { return false; } })()`, 15000);
+      await sleep(4000);
+      const s2 = JSON.parse(await evaluate(page, AD_PROBE));
+      // Shields handles in-page navigation differently (it leaves a neutralised placement), so the test is that no ad plays.
+      record('no ad plays after in-page navigation', s2.video !== first && s2.status === 'OK' && !s2.adShowing, s2);
+    }
   }
 
   if (want('sync')) {

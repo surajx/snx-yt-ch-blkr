@@ -80,6 +80,7 @@
   // Removes disallowed items from `root` in place. Returns how many were removed.
   function pruneTree(root, { isAllowed, ctxChannel, isContinuation }) {
     let removed = 0;
+    let kept = 0;
     const keptVideoIds = new Set();
     const autoplaySets = [];
     // Items with no channel of their own (a channel page's video grid) inherit the page's channel.
@@ -113,9 +114,6 @@
           removedHere++;
         }
       }
-      // A "load more" page that kept nothing: drop its continuation too, or YouTube keeps paging
-      // through results that will all be removed.
-      if (removedHere && isContinuation && arr.length && arr.every(isContinuationItem)) arr.length = 0;
       return removedHere > 0 && arr.length === 0;
     }
 
@@ -132,6 +130,7 @@
         }
         if (isItem(key, value)) {
           if (judge(value)) {
+            kept++;
             const id = value.videoId || value.contentId;
             if (typeof id === 'string') keptVideoIds.add(id);
           } else {
@@ -165,7 +164,25 @@
         }
       }
     }
+    // A "load more" page whose videos were all removed: drop its continuation too, or YouTube keeps
+    // paging through results that will all be removed. Judged for the whole reply, because what is
+    // left behind (ad slots, empty sections) can sit next to the continuation and hide the fact.
+    if (isContinuation && removed > 0 && kept === 0) dropContinuations(root);
     return removed;
+  }
+
+  function dropContinuations(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        if (isContinuationItem(node[i])) node.splice(i, 1);
+        else dropContinuations(node[i]);
+      }
+      return;
+    }
+    for (const key in node) {
+      if (!SKIP_KEYS.has(key)) dropContinuations(node[key]);
+    }
   }
 
   function serviceParam(root, name) {
@@ -200,12 +217,6 @@
   }
 
   function blockPlayerResponse(pr, reason, subreason) {
-    for (const key of [
-      'streamingData', 'playerAds', 'adPlacements', 'adSlots', 'adBreakHeartbeatParams',
-      'endscreen', 'cards', 'storyboards', 'captions', 'playbackTracking',
-    ]) {
-      delete pr[key];
-    }
     pr.playabilityStatus = {
       status: 'UNPLAYABLE',
       reason,
@@ -213,6 +224,40 @@
         playerErrorMessageRenderer: { reason: { simpleText: reason }, subreason: { simpleText: subreason } },
       },
     };
+    for (const key of [
+      'streamingData', 'playerAds', 'adPlacements', 'adSlots', 'adBreakHeartbeatParams',
+      'endscreen', 'cards', 'storyboards', 'captions', 'playbackTracking',
+    ]) {
+      // An ad blocker may have locked some of these (a plain `delete` would throw); those it already neutralised.
+      if (!Reflect.deleteProperty(pr, key)) {
+        try {
+          pr[key] = undefined;
+        } catch {}
+      }
+    }
+  }
+
+  // Watches a page global for the value YouTube assigns to it. Ad blockers (Brave Shields, uBlock
+  // Origin) hook the same globals to strip ad data, so an existing hook is kept and called, never
+  // replaced. A hook added later by such a blocker calls this one in turn.
+  function hookProperty(owner, name, onValue) {
+    const prev = Object.getOwnPropertyDescriptor(owner, name);
+    const prevGet = prev && typeof prev.get === 'function' ? prev.get : null;
+    const prevSet = prev && typeof prev.set === 'function' ? prev.set : null;
+    let own = prev && 'value' in prev ? prev.value : undefined;
+    Object.defineProperty(owner, name, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const value = prevGet ? prevGet.call(owner) : own;
+        onValue(value);
+        return value;
+      },
+      set(next) {
+        own = next;
+        if (prevSet) prevSet.call(owner, next);
+      },
+    });
   }
 
   // Prunes one API reply (or page-load data). env: { isAllowed, endpoint, requestBrowseId, pathname, lastChannel }
@@ -278,7 +323,7 @@
 
   const core = {
     endpointOf, shouldInspect, collectChannelIds, isItem, pruneTree, pruneResponse,
-    findPlayerResponses, blockPlayerResponse, collectGuideSubscriptions,
+    findPlayerResponses, blockPlayerResponse, hookProperty, collectGuideSubscriptions,
   };
 
   if (typeof window === 'undefined' || typeof document === 'undefined') {
@@ -389,39 +434,55 @@
   }
 
   // ---- page-load data: window.ytInitialData / window.ytInitialPlayerResponse ----
-  // Filtering is deferred to the first read, by which time the settings have usually arrived.
-  function hookGlobal(name, process) {
-    let value;
-    let processed = false;
+  // Each value is filtered once, in place, the first time it is read. By then the settings have
+  // usually arrived, and whatever an ad blocker's own hook does to the value has already happened.
+  const handled = new WeakSet();
+  const initialData = [
+    ['ytInitialData', (data) => {
+      if (state.enabled) prune(data, 'initial', '');
+    }],
+    ['ytInitialPlayerResponse', (pr) => {
+      if (state.enabled && (pr.videoDetails || pr.streamingData)) gate(pr);
+    }],
+  ];
+
+  function handleOnce(value, process) {
+    if (!value || typeof value !== 'object' || handled.has(value)) return;
+    handled.add(value);
     try {
-      const existing = window[name];
-      Object.defineProperty(window, name, {
-        configurable: true,
-        enumerable: true,
-        get() {
-          if (!processed && value && typeof value === 'object') {
-            processed = true;
-            try {
-              process(value);
-            } catch {}
-          }
-          return value;
-        },
-        set(next) {
-          value = next;
-          processed = false;
-        },
-      });
-      if (existing !== undefined) window[name] = existing;
+      process(value);
     } catch {}
   }
 
-  hookGlobal('ytInitialData', (data) => {
-    if (state.enabled) prune(data, 'initial', '');
-  });
-  hookGlobal('ytInitialPlayerResponse', (pr) => {
-    if (state.enabled && (pr.videoDetails || pr.streamingData)) gate(pr);
-  });
+  for (const [name, process] of initialData) {
+    try {
+      hookProperty(window, name, (value) => handleOnce(value, process));
+    } catch {}
+  }
+
+  // Safety net: if another script replaces these hooks outright, the data is still filtered as
+  // soon as the inline script that defines it has run.
+  function checkInitialData() {
+    for (const [name, process] of initialData) {
+      let value;
+      try {
+        value = window[name];
+      } catch {
+        continue;
+      }
+      handleOnce(value, process);
+    }
+  }
+  const loadObserver = new MutationObserver(checkInitialData);
+  loadObserver.observe(document, { childList: true, subtree: true });
+  document.addEventListener(
+    'DOMContentLoaded',
+    () => {
+      checkInitialData();
+      loadObserver.disconnect();
+    },
+    { once: true }
+  );
 
   // ---- API replies ----
   function handleApiReply(url, text, requestText) {
@@ -535,8 +596,11 @@
         if (playing) halt(player, video, {});
         continue;
       }
-      if (pr.playabilityStatus && pr.playabilityStatus.status !== 'OK') continue;
-      if (!isAllowed(details.channelId)) halt(player, video, details);
+      if (isAllowed(details.channelId)) continue;
+      // Already unplayable and nothing is running: the gate did its job, nothing to stop.
+      const unplayable = !!pr.playabilityStatus && pr.playabilityStatus.status !== 'OK';
+      if (unplayable && !playing) continue;
+      halt(player, video, details);
     }
   }
 
